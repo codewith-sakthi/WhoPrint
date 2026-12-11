@@ -1,0 +1,1 @@
+# Local backup / scratch data directory (live SQLite DB is stored in persistent %LOCALAPPDATA%\WhoPrint\data\whoprint.db)

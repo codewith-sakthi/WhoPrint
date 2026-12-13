@@ -10,7 +10,7 @@ from pathlib import Path
 APP_NAME = "WhoPrint"
 APP_VERSION = "1.0.0"
 APP_TITLE = "WhoPrint — Multi-Machine Student Attendance Management"
-APP_DEVELOPER = "WhoPrint Attendance Systems"
+APP_DEVELOPER = "Sakthi & Team"
 APP_DESCRIPTION = (
     "Desktop biometric attendance management system for eSSL / ZKTeco devices."
 )

@@ -64,8 +64,6 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 CREATE INDEX IF NOT EXISTS idx_students_student_id ON students(student_id);
 CREATE INDEX IF NOT EXISTS idx_students_department ON students(department);
-CREATE INDEX IF NOT EXISTS idx_students_college ON students(college);
-CREATE INDEX IF NOT EXISTS idx_machines_college ON machines(college_name);
 CREATE INDEX IF NOT EXISTS idx_attendance_machine_id ON attendance_logs(machine_id);
 CREATE INDEX IF NOT EXISTS idx_attendance_student_id ON attendance_logs(student_id);
 CREATE INDEX IF NOT EXISTS idx_attendance_punch_date ON attendance_logs(punch_date);

@@ -8,17 +8,39 @@ from datetime import datetime
 
 
 def validate_ipv4(ip_str: str) -> tuple[bool, str]:
-    """Validate an IPv4 address string."""
+    """Validate an IPv4 address string suitable for a biometric device."""
     value = (ip_str or "").strip()
     if not value:
         return False, "IP address is required."
     try:
-        addr = ipaddress.ip_address(value)
-        if addr.version != 4:
-            return False, "Only IPv4 addresses are supported."
-        return True, str(addr)
+        addr = ipaddress.IPv4Address(value)
     except ValueError:
         return False, f"Invalid IPv4 address: '{value}'."
+    if addr.is_unspecified:
+        return False, "IP address cannot be 0.0.0.0."
+    if addr.is_multicast:
+        return False, f"Multicast IP address is not allowed: '{value}'."
+    if str(addr) == "255.255.255.255":
+        return False, "Broadcast IP address is not allowed."
+    return True, str(addr)
+
+
+def validate_device_name(name: str) -> tuple[bool, str]:
+    """Validate a biometric device display name."""
+    value = (name or "").strip()
+    if not value:
+        return False, "Device Name is required."
+    if len(value) > 100:
+        return False, "Device Name must be 100 characters or fewer."
+    return True, value
+
+
+def validate_location(location: str) -> tuple[bool, str]:
+    """Validate an optional device physical location label."""
+    value = (location or "").strip()
+    if len(value) > 120:
+        return False, "Location must be 120 characters or fewer."
+    return True, value
 
 
 def validate_subnet_mask(mask_str: str) -> tuple[bool, str]:

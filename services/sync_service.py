@@ -12,6 +12,7 @@ from services.attendance_service import (
     OT_OUT_PUNCH_CODES,
     OUT_PUNCH_CODES,
 )
+from services.device_connection import DeviceBusyError
 from services.machine_service import DeviceAttendanceLog, MachineService
 from utils.logger import get_logger
 
@@ -72,12 +73,86 @@ class SyncService:
             )
 
         try:
-            logs, users, _fw, _serial = self.machine_service.fetch_attendance_and_users(
-                machine_id, include_users=bool(sync_users)
-            )
-        except Exception as exc:
-            logger.error(
-                "Sync failed for machine #%d (%s): %s",
+            with self.machine_service.connection_manager.acquire_device(
+                machine_id, "syncing", label=machine["machine_name"]
+            ):
+                try:
+                    logs, users, _fw, _serial = self.machine_service.fetch_attendance_and_users(
+                        machine_id, include_users=bool(sync_users), acquire_lock=False
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "Sync failed for machine #%d (%s): %s",
+                        machine_id,
+                        machine["machine_name"],
+                        exc,
+                    )
+                    return SyncResult(
+                        machine_id=machine_id,
+                        machine_name=machine["machine_name"],
+                        success=False,
+                        message=str(exc),
+                    )
+
+                inserted = 0
+                duplicates = 0
+                users_added = 0
+                synced_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                with self.db.transaction() as conn:
+                    for log in logs:
+                        punch_dt_str = log.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                        punch_date_str = log.timestamp.strftime("%Y-%m-%d")
+                        punch_label = _map_punch_status_label(log)
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO attendance_logs (
+                                machine_id, student_id, punch_datetime, punch_date,
+                                punch_status, raw_status, raw_punch, uid
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                machine_id,
+                                log.user_id,
+                                punch_dt_str,
+                                punch_date_str,
+                                punch_label,
+                                log.status,
+                                log.punch,
+                                log.uid,
+                            ),
+                        )
+                        if cur.rowcount > 0:
+                            inserted += 1
+                        else:
+                            duplicates += 1
+
+                    if sync_users and users:
+                        for u in users:
+                            if not u.name:
+                                continue
+                            cur_u = conn.execute(
+                                """
+                                INSERT OR IGNORE INTO students (student_id, student_name)
+                                VALUES (?, ?)
+                                """,
+                                (u.user_id, u.name),
+                            )
+                            if cur_u.rowcount > 0:
+                                users_added += 1
+
+                    conn.execute(
+                        """
+                        UPDATE machines
+                        SET last_sync = ?,
+                            updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
+                        WHERE id = ?
+                        """,
+                        (synced_at, machine_id),
+                    )
+        except DeviceBusyError as exc:
+            logger.warning(
+                "Skipped sync for busy machine #%d (%s): %s",
                 machine_id,
                 machine["machine_name"],
                 exc,
@@ -87,63 +162,6 @@ class SyncService:
                 machine_name=machine["machine_name"],
                 success=False,
                 message=str(exc),
-            )
-
-        inserted = 0
-        duplicates = 0
-        users_added = 0
-        synced_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        with self.db.transaction() as conn:
-            for log in logs:
-                punch_dt_str = log.timestamp.strftime("%Y-%m-%d %H:%M:%S")
-                punch_date_str = log.timestamp.strftime("%Y-%m-%d")
-                punch_label = _map_punch_status_label(log)
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO attendance_logs (
-                        machine_id, student_id, punch_datetime, punch_date,
-                        punch_status, raw_status, raw_punch, uid
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        machine_id,
-                        log.user_id,
-                        punch_dt_str,
-                        punch_date_str,
-                        punch_label,
-                        log.status,
-                        log.punch,
-                        log.uid,
-                    ),
-                )
-                if cur.rowcount > 0:
-                    inserted += 1
-                else:
-                    duplicates += 1
-
-            if sync_users and users:
-                for u in users:
-                    if not u.name:
-                        continue
-                    cur_u = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO students (student_id, student_name)
-                        VALUES (?, ?)
-                        """,
-                        (u.user_id, u.name),
-                    )
-                    if cur_u.rowcount > 0:
-                        users_added += 1
-
-            conn.execute(
-                """
-                UPDATE machines
-                SET last_sync = ?,
-                    updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
-                WHERE id = ?
-                """,
-                (synced_at, machine_id),
             )
 
         msg = (

@@ -1,26 +1,42 @@
-"""Machine configuration CRUD and eSSL/ZKTeco TCP/IP communication service."""
+"""Machine configuration CRUD and multi-device eSSL/ZKTeco orchestration service."""
 
 from __future__ import annotations
 
-import socket
-import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable
 
-from zk import ZK
-from zk.exception import ZKError, ZKErrorResponse, ZKNetworkError
-
 from database.db_manager import DatabaseManager
+from services.device_connection import (
+    ConnectionResult,
+    DeviceBusyError,
+    DeviceConnectionManager,
+    format_connection_status,
+    is_online_status,
+)
+from utils.credentials import describe_secret_state, protect_secret, reveal_secret
 from utils.logger import get_logger
 from utils.validators import (
     validate_comm_password,
+    validate_device_name,
     validate_ipv4,
+    validate_location,
     validate_port,
     validate_subnet_mask,
 )
 
 logger = get_logger("machine_service")
+
+__all__ = [
+    "DeviceAttendanceLog",
+    "DeviceBusyError",
+    "DeviceTestResult",
+    "DeviceUser",
+    "MachineService",
+    "format_connection_status",
+    "is_online_status",
+]
 
 
 @dataclass
@@ -32,9 +48,12 @@ class DeviceTestResult:
     firmware_version: str | None = None
     serial_number: str | None = None
     device_name: str | None = None
+    platform: str | None = None
+    mac: str | None = None
     user_count: int | None = None
     attendance_count: int | None = None
     latency_ms: int | None = None
+    error_kind: str | None = None
 
 
 @dataclass
@@ -58,8 +77,31 @@ class DeviceAttendanceLog:
     punch: int
 
 
+def _to_test_result(res: ConnectionResult) -> DeviceTestResult:
+    return DeviceTestResult(
+        success=res.success,
+        message=res.message,
+        firmware_version=res.firmware_version,
+        serial_number=res.serial_number,
+        device_name=res.device_name,
+        platform=res.platform,
+        mac=res.mac,
+        user_count=res.user_count,
+        attendance_count=res.attendance_count,
+        latency_ms=res.latency_ms,
+        error_kind=res.error_kind,
+    )
+
+
 class MachineService:
-    """Manages biometric machine records and live ZKTeco/eSSL TCP connections."""
+    """Manages biometric machine records and delegates live TCP sessions safely."""
+
+    _MACHINE_PUBLIC_COLUMNS = (
+        "id, machine_name, location, college_name, model, ip_address, subnet_mask, port, "
+        "dhcp_enabled, connection_type, communication_password, connection_status, "
+        "last_sync, last_checked_at, last_error, firmware_version, serial_number, "
+        "created_at, updated_at"
+    )
 
     def __init__(
         self,
@@ -67,9 +109,7 @@ class MachineService:
         zk_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.db = db
-        self._zk_factory = zk_factory or ZK
-        self._conn_lock = threading.RLock()
-        self._active_connections: dict[int, Any] = {}
+        self.connection_manager = DeviceConnectionManager(zk_factory=zk_factory)
 
     def _get_timeout(self) -> int:
         raw = self.db.get_setting("machine_timeout_seconds", "10")
@@ -78,47 +118,53 @@ class MachineService:
         except ValueError:
             return 10
 
-    def list_machines(self) -> list[dict[str, Any]]:
-        """Return all configured machines ordered by ID."""
-        with self.db.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, machine_name, college_name, model, ip_address, subnet_mask, port,
-                       dhcp_enabled, connection_type, communication_password,
-                       connection_status, last_sync, firmware_version,
-                       serial_number, created_at, updated_at
-                FROM machines
-                ORDER BY id ASC
-                """
-            ).fetchall()
-        result = []
-        with self._conn_lock:
-            for row in rows:
-                item = dict(row)
-                item["is_live_connected"] = item["id"] in self._active_connections
-                result.append(item)
-        return result
+    def _serialize_machine_row(self, row: Any) -> dict[str, Any]:
+        raw = dict(row)
+        stored_secret = raw.pop("communication_password", "0")
+        has_custom, is_enc, secret_label = describe_secret_state(stored_secret)
+        mid = int(raw["id"])
+        status = raw.get("connection_status") or "Disconnected"
+        raw["has_password"] = has_custom
+        raw["password_protected"] = is_enc
+        raw["password_display"] = secret_label
+        raw["online_state"] = "Online" if is_online_status(status) else "Offline"
+        raw["status_display"] = format_connection_status(status)
+        raw["is_live_connected"] = self.connection_manager.is_live_connected(mid)
+        raw["active_operation"] = self.connection_manager.get_active_operation(mid)
+        return raw
 
-    def get_machine(self, machine_id: int) -> dict[str, Any] | None:
-        """Fetch a single machine configuration by ID."""
+    def _get_machine_secret(self, machine_id: int) -> tuple[dict[str, Any] | None, str]:
+        """Internal helper returning (public_machine_dict, decrypted_comm_password)."""
         with self.db.connection() as conn:
             row = conn.execute(
-                """
-                SELECT id, machine_name, college_name, model, ip_address, subnet_mask, port,
-                       dhcp_enabled, connection_type, communication_password,
-                       connection_status, last_sync, firmware_version,
-                       serial_number, created_at, updated_at
-                FROM machines
-                WHERE id = ?
-                """,
+                f"SELECT {self._MACHINE_PUBLIC_COLUMNS} FROM machines WHERE id = ?",
+                (machine_id,),
+            ).fetchone()
+        if not row:
+            return None, "0"
+        stored_secret = row["communication_password"]
+        public = self._serialize_machine_row(row)
+        plain_secret = reveal_secret(stored_secret)
+        return public, plain_secret
+
+    def list_machines(self) -> list[dict[str, Any]]:
+        """Return all configured machines ordered by ID (without plaintext passwords)."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                f"SELECT {self._MACHINE_PUBLIC_COLUMNS} FROM machines ORDER BY id ASC"
+            ).fetchall()
+        return [self._serialize_machine_row(row) for row in rows]
+
+    def get_machine(self, machine_id: int) -> dict[str, Any] | None:
+        """Fetch a single machine configuration by ID (without plaintext password)."""
+        with self.db.connection() as conn:
+            row = conn.execute(
+                f"SELECT {self._MACHINE_PUBLIC_COLUMNS} FROM machines WHERE id = ?",
                 (machine_id,),
             ).fetchone()
         if not row:
             return None
-        item = dict(row)
-        with self._conn_lock:
-            item["is_live_connected"] = machine_id in self._active_connections
-        return item
+        return self._serialize_machine_row(row)
 
     def list_colleges(self) -> list[str]:
         """Return distinct non-empty college names across configured machines and students."""
@@ -143,6 +189,29 @@ class MachineService:
             ).fetchone()
         return row["latest"] if row and row["latest"] else None
 
+    def get_device_summary(self) -> dict[str, int]:
+        """Return aggregate device status counts for UI summary cards."""
+        machines = self.list_machines()
+        total = len(machines)
+        online = sum(1 for m in machines if is_online_status(m["connection_status"]))
+        connected = sum(1 for m in machines if m["connection_status"] == "Connected")
+        errors = sum(1 for m in machines if m["connection_status"] == "Error")
+        busy = sum(1 for m in machines if m["active_operation"] is not None)
+        return {
+            "total": total,
+            "online": online,
+            "connected": connected,
+            "offline": total - online,
+            "errors": errors,
+            "busy": busy,
+        }
+
+    def is_device_busy(self, machine_id: int) -> bool:
+        return self.connection_manager.is_busy(machine_id)
+
+    def get_active_operation(self, machine_id: int) -> str | None:
+        return self.connection_manager.get_active_operation(machine_id)
+
     def _validate_machine_fields(
         self,
         machine_name: str,
@@ -150,11 +219,17 @@ class MachineService:
         ip_address: str,
         subnet_mask: str,
         port: str | int,
-        communication_password: str,
+        communication_password: str | None,
+        location: str = "",
     ) -> dict[str, Any]:
-        name = (machine_name or "").strip()
-        if not name:
-            raise ValueError("Machine Name is required.")
+        ok_name, name_val = validate_device_name(machine_name)
+        if not ok_name:
+            raise ValueError(name_val)
+
+        ok_loc, loc_val = validate_location(location)
+        if not ok_loc:
+            raise ValueError(loc_val)
+
         model_clean = (model or "eSSL X990").strip() or "eSSL X990"
 
         ok_ip, ip_val = validate_ipv4(ip_address)
@@ -169,12 +244,16 @@ class MachineService:
         if not ok_port:
             raise ValueError(str(port_val))
 
-        ok_pwd, pwd_val = validate_comm_password(communication_password)
-        if not ok_pwd:
-            raise ValueError(str(pwd_val))
+        pwd_val: str | None = None
+        if communication_password is not None:
+            ok_pwd, validated_pwd = validate_comm_password(communication_password)
+            if not ok_pwd:
+                raise ValueError(str(validated_pwd))
+            pwd_val = validated_pwd
 
         return {
-            "machine_name": name,
+            "machine_name": name_val,
+            "location": loc_val,
             "model": model_clean,
             "ip_address": ip_val,
             "subnet_mask": mask_val,
@@ -193,13 +272,21 @@ class MachineService:
         connection_type: str = "LAN",
         communication_password: str = "0",
         college_name: str = "",
+        location: str = "",
     ) -> int:
-        """Validate and insert a new biometric machine into SQLite."""
+        """Validate and insert a new biometric machine into SQLite with encrypted key."""
         clean = self._validate_machine_fields(
-            machine_name, model, ip_address, subnet_mask, port, communication_password
+            machine_name,
+            model,
+            ip_address,
+            subnet_mask,
+            port,
+            communication_password if communication_password is not None else "0",
+            location=location,
         )
         conn_type = (connection_type or "LAN").strip() or "LAN"
         college = (college_name or "").strip()
+        protected_pwd = protect_secret(clean["communication_password"] or "0")
 
         with self.db.transaction() as conn:
             existing = conn.execute(
@@ -213,13 +300,14 @@ class MachineService:
             cursor = conn.execute(
                 """
                 INSERT INTO machines (
-                    machine_name, college_name, model, ip_address, subnet_mask, port,
+                    machine_name, location, college_name, model, ip_address, subnet_mask, port,
                     dhcp_enabled, connection_type, communication_password,
                     connection_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Disconnected')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Disconnected')
                 """,
                 (
                     clean["machine_name"],
+                    clean["location"],
                     college,
                     clean["model"],
                     clean["ip_address"],
@@ -227,17 +315,18 @@ class MachineService:
                     clean["port"],
                     1 if dhcp_enabled else 0,
                     conn_type,
-                    clean["communication_password"],
+                    protected_pwd,
                 ),
             )
             machine_id = int(cursor.lastrowid)
 
         logger.info(
-            "Added machine #%d '%s' (%s:%d)",
+            "Added machine #%d '%s' (%s:%d, location='%s')",
             machine_id,
             clean["machine_name"],
             clean["ip_address"],
             clean["port"],
+            clean["location"],
         )
         return machine_id
 
@@ -251,32 +340,49 @@ class MachineService:
         subnet_mask: str = "255.255.255.0",
         dhcp_enabled: bool = False,
         connection_type: str = "LAN",
-        communication_password: str = "0",
+        communication_password: str | None = None,
         college_name: str | None = None,
+        location: str | None = None,
     ) -> None:
-        """Update an existing machine configuration without altering attendance records."""
-        clean = self._validate_machine_fields(
-            machine_name, model, ip_address, subnet_mask, port, communication_password
-        )
-        conn_type = (connection_type or "LAN").strip() or "LAN"
+        """Update a machine configuration without altering attendance records.
 
-        # Disconnect active socket if connection params changed
-        current = self.get_machine(machine_id)
+        Pass ``communication_password=None`` to keep the existing saved password.
+        """
+        current, current_plain_pwd = self._get_machine_secret(machine_id)
         if not current:
             raise ValueError(f"Machine ID {machine_id} not found.")
+
+        effective_location = (
+            current.get("location", "") if location is None else str(location)
+        )
+        clean = self._validate_machine_fields(
+            machine_name,
+            model,
+            ip_address,
+            subnet_mask,
+            port,
+            communication_password,
+            location=effective_location,
+        )
+        conn_type = (connection_type or "LAN").strip() or "LAN"
         college = (
             current.get("college_name", "")
             if college_name is None
             else str(college_name).strip()
         )
-        if (
+        new_plain_pwd = (
+            current_plain_pwd
+            if clean["communication_password"] is None
+            else clean["communication_password"]
+        )
+        connection_changed = (
             current["ip_address"] != clean["ip_address"]
             or int(current["port"]) != clean["port"]
-            or str(current["communication_password"]) != clean["communication_password"]
-        ):
-            self.disconnect_machine(machine_id)
+            or current_plain_pwd != new_plain_pwd
+        )
 
-        with self.db.transaction() as conn:
+        # Validate duplicate IP:port before touching live session
+        with self.db.connection() as conn:
             dup = conn.execute(
                 "SELECT id FROM machines WHERE ip_address = ? AND port = ? AND id != ?",
                 (clean["ip_address"], clean["port"], machine_id),
@@ -285,42 +391,153 @@ class MachineService:
                 raise ValueError(
                     f"Another machine already uses {clean['ip_address']}:{clean['port']}."
                 )
-            conn.execute(
-                """
-                UPDATE machines
-                SET machine_name = ?,
-                    college_name = ?,
-                    model = ?,
-                    ip_address = ?,
-                    subnet_mask = ?,
-                    port = ?,
-                    dhcp_enabled = ?,
-                    connection_type = ?,
-                    communication_password = ?,
-                    updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
-                WHERE id = ?
-                """,
-                (
-                    clean["machine_name"],
-                    college,
-                    clean["model"],
-                    clean["ip_address"],
-                    clean["subnet_mask"],
-                    clean["port"],
-                    1 if dhcp_enabled else 0,
-                    conn_type,
-                    clean["communication_password"],
+
+        if connection_changed:
+            with self.connection_manager.acquire_device(
+                machine_id, "updating", label=current["machine_name"]
+            ):
+                self.connection_manager.drop_session(machine_id)
+                self._apply_machine_update(
                     machine_id,
-                ),
+                    clean,
+                    college,
+                    conn_type,
+                    dhcp_enabled,
+                    new_plain_pwd,
+                    reset_status=True,
+                )
+        else:
+            self._apply_machine_update(
+                machine_id,
+                clean,
+                college,
+                conn_type,
+                dhcp_enabled,
+                new_plain_pwd if communication_password is not None else None,
+                reset_status=False,
             )
+
         logger.info("Updated machine #%d '%s'", machine_id, clean["machine_name"])
 
-    def delete_machine(self, machine_id: int) -> None:
-        """Disconnect and remove a machine (cascades its raw attendance logs)."""
-        self.disconnect_machine(machine_id)
+    def _apply_machine_update(
+        self,
+        machine_id: int,
+        clean: dict[str, Any],
+        college: str,
+        conn_type: str,
+        dhcp_enabled: bool,
+        plain_password_to_save: str | None,
+        reset_status: bool,
+    ) -> None:
         with self.db.transaction() as conn:
-            conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
-        logger.info("Deleted machine #%d", machine_id)
+            if plain_password_to_save is not None:
+                protected_pwd = protect_secret(plain_password_to_save)
+                if reset_status:
+                    conn.execute(
+                        """
+                        UPDATE machines
+                        SET machine_name = ?,
+                            location = ?,
+                            college_name = ?,
+                            model = ?,
+                            ip_address = ?,
+                            subnet_mask = ?,
+                            port = ?,
+                            dhcp_enabled = ?,
+                            connection_type = ?,
+                            communication_password = ?,
+                            connection_status = 'Disconnected',
+                            last_error = NULL,
+                            updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
+                        WHERE id = ?
+                        """,
+                        (
+                            clean["machine_name"],
+                            clean["location"],
+                            college,
+                            clean["model"],
+                            clean["ip_address"],
+                            clean["subnet_mask"],
+                            clean["port"],
+                            1 if dhcp_enabled else 0,
+                            conn_type,
+                            protected_pwd,
+                            machine_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE machines
+                        SET machine_name = ?,
+                            location = ?,
+                            college_name = ?,
+                            model = ?,
+                            ip_address = ?,
+                            subnet_mask = ?,
+                            port = ?,
+                            dhcp_enabled = ?,
+                            connection_type = ?,
+                            communication_password = ?,
+                            updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
+                        WHERE id = ?
+                        """,
+                        (
+                            clean["machine_name"],
+                            clean["location"],
+                            college,
+                            clean["model"],
+                            clean["ip_address"],
+                            clean["subnet_mask"],
+                            clean["port"],
+                            1 if dhcp_enabled else 0,
+                            conn_type,
+                            protected_pwd,
+                            machine_id,
+                        ),
+                    )
+            else:
+                conn.execute(
+                    """
+                    UPDATE machines
+                    SET machine_name = ?,
+                        location = ?,
+                        college_name = ?,
+                        model = ?,
+                        ip_address = ?,
+                        subnet_mask = ?,
+                        port = ?,
+                        dhcp_enabled = ?,
+                        connection_type = ?,
+                        updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
+                    WHERE id = ?
+                    """,
+                    (
+                        clean["machine_name"],
+                        clean["location"],
+                        college,
+                        clean["model"],
+                        clean["ip_address"],
+                        clean["subnet_mask"],
+                        clean["port"],
+                        1 if dhcp_enabled else 0,
+                        conn_type,
+                        machine_id,
+                    ),
+                )
+
+    def delete_machine(self, machine_id: int) -> None:
+        """Safely disconnect and remove a machine (cascades its raw attendance logs)."""
+        machine = self.get_machine(machine_id)
+        if not machine:
+            raise ValueError(f"Machine ID {machine_id} not found.")
+        with self.connection_manager.acquire_device(
+            machine_id, "deleting", label=machine["machine_name"]
+        ):
+            self.connection_manager.drop_session(machine_id)
+            with self.db.transaction() as conn:
+                conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
+        logger.info("Deleted machine #%d '%s'", machine_id, machine["machine_name"])
 
     def _set_status(
         self,
@@ -328,29 +545,50 @@ class MachineService:
         status: str,
         firmware_version: str | None = None,
         serial_number: str | None = None,
+        last_error: str | None = None,
+        update_checked_at: bool = False,
+        clear_error: bool = False,
     ) -> None:
+        checked_at = (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S") if update_checked_at else None
+        )
         with self.db.transaction() as conn:
-            if firmware_version is not None or serial_number is not None:
+            if clear_error:
+                err_sql = "last_error = NULL"
+                err_params: list[Any] = []
+            elif last_error is not None:
+                err_sql = "last_error = ?"
+                err_params = [str(last_error)[:500]]
+            else:
+                err_sql = "last_error = last_error"
+                err_params = []
+
+            if checked_at is not None:
                 conn.execute(
-                    """
+                    f"""
                     UPDATE machines
                     SET connection_status = ?,
                         firmware_version = COALESCE(?, firmware_version),
                         serial_number = COALESCE(?, serial_number),
+                        last_checked_at = ?,
+                        {err_sql},
                         updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
                     WHERE id = ?
                     """,
-                    (status, firmware_version, serial_number, machine_id),
+                    [status, firmware_version, serial_number, checked_at, *err_params, machine_id],
                 )
             else:
                 conn.execute(
-                    """
+                    f"""
                     UPDATE machines
                     SET connection_status = ?,
+                        firmware_version = COALESCE(?, firmware_version),
+                        serial_number = COALESCE(?, serial_number),
+                        {err_sql},
                         updated_at = strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')
                     WHERE id = ?
                     """,
-                    (status, machine_id),
+                    [status, firmware_version, serial_number, *err_params, machine_id],
                 )
 
     def mark_last_sync(self, machine_id: int, timestamp_str: str | None = None) -> str:
@@ -368,257 +606,204 @@ class MachineService:
             )
         return ts
 
-    def _open_zk_session(
-        self, ip_address: str, port: int, password: str, timeout: int
-    ) -> Any:
-        """Establish a ZKTeco/eSSL TCP session (with clean error mapping)."""
-        pwd_int = int(password or "0")
-        # Fast TCP availability probe unless using a custom test factory
-        if self._zk_factory is ZK:
-            try:
-                with socket.create_connection((ip_address, port), timeout=min(timeout, 5)):
-                    pass
-            except socket.timeout as exc:
-                raise ConnectionError(
-                    f"Connection timed out reaching {ip_address}:{port}."
-                ) from exc
-            except OSError as exc:
-                raise ConnectionError(
-                    f"Cannot reach {ip_address}:{port} ({exc})."
-                ) from exc
-
-        zk = self._zk_factory(
-            ip_address,
-            port=port,
-            timeout=timeout,
-            password=pwd_int,
-            force_udp=False,
-            ommit_ping=True,
-        )
-        try:
-            conn = zk.connect()
-            return conn
-        except ZKErrorResponse as exc:
-            msg = str(exc)
-            if "Unauthenticated" in msg or "auth" in msg.lower():
-                raise PermissionError(
-                    f"Authentication rejected by {ip_address}:{port}. Check Comm Key."
-                ) from exc
-            raise ConnectionError(f"Device error at {ip_address}:{port}: {msg}") from exc
-        except (ZKNetworkError, ZKError, OSError) as exc:
-            raise ConnectionError(
-                f"Failed to connect to {ip_address}:{port}: {exc}"
-            ) from exc
-
-    def _safe_read_device_metadata(self, conn: Any) -> tuple[str | None, str | None, str | None]:
-        fw = serial = name = None
-        for attr, setter in (
-            ("get_firmware_version", "fw"),
-            ("get_serialnumber", "serial"),
-            ("get_device_name", "name"),
-        ):
-            fn = getattr(conn, attr, None)
-            if callable(fn):
-                try:
-                    val = fn()
-                    if val is not None:
-                        text = str(val).strip("\x00 ").strip()
-                        if setter == "fw":
-                            fw = text or None
-                        elif setter == "serial":
-                            serial = text or None
-                        else:
-                            name = text or None
-                except Exception:
-                    pass
-        return fw, serial, name
-
     def test_connection_params(
         self,
         ip_address: str,
         port: str | int = 4370,
-        communication_password: str = "0",
+        communication_password: str | None = "0",
         timeout: int | None = None,
+        machine_id: int | None = None,
     ) -> DeviceTestResult:
-        """Test connectivity and protocol handshake against IP:port without saving."""
-        ok_ip, ip_val = validate_ipv4(ip_address)
-        if not ok_ip:
-            return DeviceTestResult(False, str(ip_val))
-        ok_port, port_val = validate_port(port)
-        if not ok_port:
-            return DeviceTestResult(False, str(port_val))
-        ok_pwd, pwd_val = validate_comm_password(communication_password)
-        if not ok_pwd:
-            return DeviceTestResult(False, str(pwd_val))
+        """Test connectivity and protocol handshake against IP:port without saving.
 
-        eff_timeout = timeout or self._get_timeout()
-        started = datetime.now()
-        conn = None
-        try:
-            conn = self._open_zk_session(
-                str(ip_val), int(port_val), str(pwd_val), eff_timeout
-            )
-            fw, serial, dev_name = self._safe_read_device_metadata(conn)
-            latency_ms = int((datetime.now() - started).total_seconds() * 1000)
-            parts = [f"Connected to {ip_val}:{port_val} ({latency_ms} ms)"]
-            if dev_name:
-                parts.append(f"Device: {dev_name}")
-            if serial:
-                parts.append(f"SN: {serial}")
-            if fw:
-                parts.append(f"FW: {fw}")
-            return DeviceTestResult(
-                success=True,
-                message=" | ".join(parts),
-                firmware_version=fw,
-                serial_number=serial,
-                device_name=dev_name,
-                latency_ms=latency_ms,
-            )
-        except Exception as exc:
-            logger.warning("Test connection failed for %s:%s: %s", ip_val, port_val, exc)
-            return DeviceTestResult(False, str(exc))
-        finally:
-            if conn is not None:
-                try:
-                    conn.disconnect()
-                except Exception:
-                    pass
+        When ``communication_password`` is None and ``machine_id`` is supplied, the
+        device's stored (encrypted) key is used internally without exposing it to UI.
+        """
+        effective_pwd = communication_password
+        if effective_pwd is None:
+            if machine_id is not None:
+                _m, stored_plain = self._get_machine_secret(machine_id)
+                effective_pwd = stored_plain
+            else:
+                effective_pwd = "0"
+
+        eff_timeout = timeout if timeout is not None else self._get_timeout()
+        res = self.connection_manager.test_endpoint(
+            ip_address=ip_address,
+            port=port,
+            password=effective_pwd,
+            timeout=eff_timeout,
+            include_counts=True,
+        )
+        return _to_test_result(res)
 
     def test_machine_connection(self, machine_id: int) -> DeviceTestResult:
-        """Test connectivity to a stored machine and update its DB metadata if reachable."""
-        machine = self.get_machine(machine_id)
+        """Test connectivity to a stored machine without colliding with active operations."""
+        machine, plain_pwd = self._get_machine_secret(machine_id)
         if not machine:
-            return DeviceTestResult(False, f"Machine ID {machine_id} not found.")
+            return DeviceTestResult(False, f"Machine ID {machine_id} not found.", error_kind="invalid_input")
 
-        result = self.test_connection_params(
-            machine["ip_address"],
-            machine["port"],
-            machine["communication_password"],
-        )
-        if result.success:
-            # Update metadata; keep live status accurate
-            with self._conn_lock:
-                status = (
-                    "Connected"
-                    if machine_id in self._active_connections
-                    else "Reachable"
+        try:
+            with self.connection_manager.acquire_device(
+                machine_id, "testing", label=machine["machine_name"]
+            ):
+                # If already holding a live session, probe it directly instead of opening a second socket
+                if self.connection_manager.is_live_connected(machine_id):
+                    conn_res = self.connection_manager.connect_device(
+                        machine_id=machine_id,
+                        machine_name=machine["machine_name"],
+                        ip_address=machine["ip_address"],
+                        port=int(machine["port"]),
+                        password=plain_pwd,
+                        timeout=self._get_timeout(),
+                    )
+                    if conn_res.success:
+                        self._set_status(
+                            machine_id,
+                            "Connected",
+                            firmware_version=conn_res.firmware_version,
+                            serial_number=conn_res.serial_number,
+                            update_checked_at=True,
+                            clear_error=True,
+                        )
+                    else:
+                        self._set_status(
+                            machine_id,
+                            "Error",
+                            last_error=conn_res.message,
+                            update_checked_at=True,
+                        )
+                    return _to_test_result(conn_res)
+
+                conn_res = self.connection_manager.test_endpoint(
+                    ip_address=machine["ip_address"],
+                    port=int(machine["port"]),
+                    password=plain_pwd,
+                    timeout=self._get_timeout(),
+                    include_counts=True,
                 )
-            self._set_status(
-                machine_id,
-                status,
-                firmware_version=result.firmware_version,
-                serial_number=result.serial_number,
-            )
-        else:
-            with self._conn_lock:
-                self._active_connections.pop(machine_id, None)
-            self._set_status(machine_id, "Error")
-        return result
+                if conn_res.success:
+                    self._set_status(
+                        machine_id,
+                        "Reachable",
+                        firmware_version=conn_res.firmware_version,
+                        serial_number=conn_res.serial_number,
+                        update_checked_at=True,
+                        clear_error=True,
+                    )
+                else:
+                    self.connection_manager.drop_session(machine_id)
+                    self._set_status(
+                        machine_id,
+                        "Error",
+                        last_error=conn_res.message,
+                        update_checked_at=True,
+                    )
+                return _to_test_result(conn_res)
+        except DeviceBusyError as exc:
+            return DeviceTestResult(False, str(exc), error_kind="busy")
+
+    def check_all_machines_status(self, max_workers: int = 5) -> list[dict[str, Any]]:
+        """Probe all configured machines concurrently (bounded pool) and return outcomes."""
+        machines = self.list_machines()
+        if not machines:
+            return []
+
+        results: dict[int, dict[str, Any]] = {}
+        workers = max(1, min(max_workers, len(machines)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(self.test_machine_connection, int(m["id"])): m
+                for m in machines
+            }
+            for future in as_completed(future_map):
+                m = future_map[future]
+                mid = int(m["id"])
+                try:
+                    res = future.result()
+                except Exception as exc:
+                    res = DeviceTestResult(False, str(exc), error_kind="network")
+                results[mid] = {
+                    "machine_id": mid,
+                    "machine_name": m["machine_name"],
+                    "result": res,
+                }
+        return [results[int(m["id"])] for m in machines]
 
     def connect_machine(self, machine_id: int) -> DeviceTestResult:
-        """Open and retain a live protocol session to a machine."""
+        """Open and retain a verified live protocol session to a machine."""
+        machine, plain_pwd = self._get_machine_secret(machine_id)
+        if not machine:
+            return DeviceTestResult(False, f"Machine ID {machine_id} not found.", error_kind="invalid_input")
+
+        try:
+            with self.connection_manager.acquire_device(
+                machine_id, "connecting", label=machine["machine_name"]
+            ):
+                conn_res = self.connection_manager.connect_device(
+                    machine_id=machine_id,
+                    machine_name=machine["machine_name"],
+                    ip_address=machine["ip_address"],
+                    port=int(machine["port"]),
+                    password=plain_pwd,
+                    timeout=self._get_timeout(),
+                )
+                if conn_res.success:
+                    self._set_status(
+                        machine_id,
+                        "Connected",
+                        firmware_version=conn_res.firmware_version,
+                        serial_number=conn_res.serial_number,
+                        update_checked_at=True,
+                        clear_error=True,
+                    )
+                else:
+                    self._set_status(
+                        machine_id,
+                        "Error",
+                        last_error=conn_res.message,
+                        update_checked_at=True,
+                    )
+                return _to_test_result(conn_res)
+        except DeviceBusyError as exc:
+            return DeviceTestResult(False, str(exc), error_kind="busy")
+
+    def disconnect_machine(self, machine_id: int) -> DeviceTestResult:
+        """Safely disconnect an active machine session and update status."""
         machine = self.get_machine(machine_id)
         if not machine:
-            return DeviceTestResult(False, f"Machine ID {machine_id} not found.")
-
-        with self._conn_lock:
-            existing = self._active_connections.get(machine_id)
-            if existing is not None:
-                try:
-                    fw, serial, dev_name = self._safe_read_device_metadata(existing)
-                    self._set_status(machine_id, "Connected", fw, serial)
-                    return DeviceTestResult(
-                        True,
-                        f"Already connected to {machine['machine_name']} ({machine['ip_address']}:{machine['port']}).",
-                        firmware_version=fw,
-                        serial_number=serial,
-                        device_name=dev_name,
-                    )
-                except Exception:
-                    self._active_connections.pop(machine_id, None)
-
-        timeout = self._get_timeout()
-        started = datetime.now()
+            return DeviceTestResult(False, f"Machine ID {machine_id} not found.", error_kind="invalid_input")
         try:
-            conn = self._open_zk_session(
-                machine["ip_address"],
-                int(machine["port"]),
-                machine["communication_password"],
-                timeout,
-            )
-            fw, serial, dev_name = self._safe_read_device_metadata(conn)
-            with self._conn_lock:
-                self._active_connections[machine_id] = conn
-            self._set_status(machine_id, "Connected", fw, serial)
-            latency_ms = int((datetime.now() - started).total_seconds() * 1000)
-            logger.info(
-                "Connected to machine #%d (%s:%s)",
-                machine_id,
-                machine["ip_address"],
-                machine["port"],
-            )
-            return DeviceTestResult(
-                success=True,
-                message=f"Connected to {machine['machine_name']} ({latency_ms} ms)",
-                firmware_version=fw,
-                serial_number=serial,
-                device_name=dev_name,
-                latency_ms=latency_ms,
-            )
-        except Exception as exc:
-            self._set_status(machine_id, "Error")
-            logger.error("Failed connecting to machine #%d: %s", machine_id, exc)
-            return DeviceTestResult(False, str(exc))
-
-    def disconnect_machine(self, machine_id: int) -> None:
-        """Safely disconnect an active machine session and update status."""
-        with self._conn_lock:
-            conn = self._active_connections.pop(machine_id, None)
-        if conn is not None:
-            try:
-                conn.disconnect()
-            except Exception as exc:
-                logger.warning("Disconnect warning for machine #%d: %s", machine_id, exc)
-
-        if self.get_machine(machine_id) is not None:
-            self._set_status(machine_id, "Disconnected")
-        logger.info("Disconnected machine #%d", machine_id)
+            with self.connection_manager.acquire_device(
+                machine_id, "disconnecting", label=machine["machine_name"]
+            ):
+                self.connection_manager.drop_session(machine_id)
+                self._set_status(machine_id, "Disconnected", clear_error=True)
+            logger.info("Disconnected machine #%d '%s'", machine_id, machine["machine_name"])
+            return DeviceTestResult(True, f"Disconnected '{machine['machine_name']}'.")
+        except DeviceBusyError as exc:
+            return DeviceTestResult(False, str(exc), error_kind="busy")
 
     def disconnect_all(self) -> None:
         """Disconnect all open device sessions (called during app shutdown)."""
-        with self._conn_lock:
-            ids = list(self._active_connections.keys())
+        ids = self.connection_manager.disconnect_all()
         for mid in ids:
-            self.disconnect_machine(mid)
+            if self.get_machine(mid) is not None:
+                self._set_status(mid, "Disconnected")
 
-    def _get_or_open_session(self, machine_id: int) -> tuple[Any, bool]:
-        """Return (conn, opened_temporarily). Reuses live session if connected."""
-        with self._conn_lock:
-            existing = self._active_connections.get(machine_id)
-            if existing is not None:
-                return existing, False
-
-        machine = self.get_machine(machine_id)
-        if not machine:
-            raise ValueError(f"Machine ID {machine_id} not found.")
-
-        conn = self._open_zk_session(
-            machine["ip_address"],
-            int(machine["port"]),
-            machine["communication_password"],
-            self._get_timeout(),
-        )
-        return conn, True
-
-    def fetch_attendance_and_users(
-        self, machine_id: int, include_users: bool = True
+    def _fetch_from_device_locked(
+        self, machine_id: int, machine: dict[str, Any], plain_pwd: str, include_users: bool
     ) -> tuple[list[DeviceAttendanceLog], list[DeviceUser], str | None, str | None]:
-        """Retrieve real attendance logs and optionally user directory from a device."""
-        conn, temporary = self._get_or_open_session(machine_id)
+        conn, temporary = self.connection_manager.get_or_open_session(
+            machine_id=machine_id,
+            ip_address=machine["ip_address"],
+            port=int(machine["port"]),
+            password=plain_pwd,
+            timeout=self._get_timeout(),
+        )
         disabled = False
         try:
-            fw, serial, _ = self._safe_read_device_metadata(conn)
+            info = self.connection_manager.read_device_info(conn, include_counts=False)
             try:
                 conn.disable_device()
                 disabled = True
@@ -658,23 +843,32 @@ class MachineService:
                         )
                     )
 
+            if temporary:
+                self.connection_manager.promote_session(machine_id, conn)
+
             self._set_status(
                 machine_id,
                 "Connected",
-                firmware_version=fw,
-                serial_number=serial,
+                firmware_version=info.firmware_version,
+                serial_number=info.serial_number,
+                update_checked_at=True,
+                clear_error=True,
             )
-            if temporary:
-                with self._conn_lock:
-                    self._active_connections[machine_id] = conn
-            return logs, users, fw, serial
-        except Exception:
+            return logs, users, info.firmware_version, info.serial_number
+        except Exception as exc:
             if temporary:
                 try:
                     conn.disconnect()
                 except Exception:
                     pass
-                self._set_status(machine_id, "Error")
+            else:
+                self.connection_manager.drop_session(machine_id)
+            self._set_status(
+                machine_id,
+                "Error",
+                last_error=str(exc),
+                update_checked_at=True,
+            )
             raise
         finally:
             if disabled:
@@ -682,6 +876,28 @@ class MachineService:
                     conn.enable_device()
                 except Exception:
                     pass
+
+    def fetch_attendance_and_users(
+        self,
+        machine_id: int,
+        include_users: bool = True,
+        acquire_lock: bool = True,
+    ) -> tuple[list[DeviceAttendanceLog], list[DeviceUser], str | None, str | None]:
+        """Retrieve real attendance logs and optionally user directory from a device."""
+        machine, plain_pwd = self._get_machine_secret(machine_id)
+        if not machine:
+            raise ValueError(f"Machine ID {machine_id} not found.")
+
+        if acquire_lock:
+            with self.connection_manager.acquire_device(
+                machine_id, "syncing", label=machine["machine_name"]
+            ):
+                return self._fetch_from_device_locked(
+                    machine_id, machine, plain_pwd, include_users
+                )
+        return self._fetch_from_device_locked(
+            machine_id, machine, plain_pwd, include_users
+        )
 
     def get_connected_count(self) -> int:
         with self.db.connection() as conn:

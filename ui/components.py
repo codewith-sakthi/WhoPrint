@@ -349,12 +349,34 @@ class RawPunchesModal(BaseModal):
         ).pack()
 
 
+def format_device_status_badge(status: str, active_operation: str | None = None) -> str:
+    """Format a concise Online/Offline status label with indicator symbol."""
+    if active_operation:
+        return f"⟳ Busy ({active_operation})"
+    st = (status or "Disconnected").strip()
+    if st == "Connected":
+        return "● Online (Connected)"
+    if st == "Reachable":
+        return "◐ Online (Reachable)"
+    if st == "Error":
+        return "✕ Offline (Error)"
+    return "○ Offline"
+
+
 def build_machine_option_list(machines: list[dict[str, Any]]) -> tuple[list[str], dict[str, int | None]]:
     """Build dropdown display labels and mapping to machine_id (None = All Machines)."""
     labels = ["All Machines"]
     mapping: dict[str, int | None] = {"All Machines": None}
     for m in machines:
-        status_icon = "●" if m.get("connection_status") == "Connected" else "○"
+        st = m.get("connection_status")
+        if st == "Connected":
+            status_icon = "●"
+        elif st == "Reachable":
+            status_icon = "◐"
+        elif st == "Error":
+            status_icon = "✕"
+        else:
+            status_icon = "○"
         label = f"{status_icon} {m['machine_name']} ({m['ip_address']})"
         labels.append(label)
         mapping[label] = int(m["id"])

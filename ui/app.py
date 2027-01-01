@@ -313,10 +313,9 @@ class WhoPrintApp(ctk.CTk):
         self._refresh_sidebar_status()
 
     def _refresh_sidebar_status(self) -> None:
-        machines = self.machine_service.list_machines()
-        connected = sum(1 for m in machines if m["connection_status"] == "Connected")
+        summary = self.machine_service.get_device_summary()
         self.sidebar_status_label.configure(
-            text=f"Devices: {connected}/{len(machines)} connected"
+            text=f"Devices: {summary['online']}/{summary['total']} online"
         )
 
     def _refresh_active_page(self) -> None:

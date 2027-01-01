@@ -16,6 +16,7 @@ from config.settings import (
     get_resource_path,
 )
 from database.migrations import run_migrations
+from utils.credentials import protect_secret
 from utils.logger import get_logger
 
 logger = get_logger("db")
@@ -100,12 +101,13 @@ class DatabaseManager:
             conn.execute(
                 """
                 INSERT INTO machines (
-                    machine_name, college_name, model, ip_address, subnet_mask, port,
+                    machine_name, location, college_name, model, ip_address, subnet_mask, port,
                     dhcp_enabled, connection_type, communication_password, connection_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Disconnected')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Disconnected')
                 """,
                 (
                     cfg["machine_name"],
+                    cfg.get("location", ""),
                     cfg.get("college_name", ""),
                     cfg["model"],
                     cfg["ip_address"],
@@ -113,7 +115,7 @@ class DatabaseManager:
                     cfg["port"],
                     cfg["dhcp_enabled"],
                     cfg["connection_type"],
-                    cfg["communication_password"],
+                    protect_secret(cfg["communication_password"]),
                 ),
             )
             logger.info(

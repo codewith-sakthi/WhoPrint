@@ -6,6 +6,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS machines (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     machine_name TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
     college_name TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT 'eSSL X990',
     ip_address TEXT NOT NULL,
@@ -16,6 +17,8 @@ CREATE TABLE IF NOT EXISTS machines (
     communication_password TEXT NOT NULL DEFAULT '0',
     connection_status TEXT NOT NULL DEFAULT 'Disconnected',
     last_sync TEXT DEFAULT NULL,
+    last_checked_at TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL,
     firmware_version TEXT DEFAULT NULL,
     serial_number TEXT DEFAULT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')),

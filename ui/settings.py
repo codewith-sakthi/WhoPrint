@@ -27,7 +27,7 @@ from services.export_service import ExportService
 from services.machine_service import MachineService
 from services.student_service import StudentService
 from services.sync_service import SyncService
-from ui.components import DataTable, run_async
+from ui.components import DataTable, format_device_status_badge, run_async
 from ui.students import StudentFormModal
 from utils.validators import (
     validate_comm_password,
@@ -220,45 +220,75 @@ class SettingsView(ctk.CTkFrame):
         )
         self.dev_machine_menu.grid(row=0, column=1, sticky="ew", pady=7)
 
-        self._label(g, 1, "College Name")
+        self._label(g, 1, "Location")
+        self.dev_location_entry = ctk.CTkEntry(
+            g,
+            placeholder_text="e.g. Main Block Entrance",
+            fg_color=self.p["bg_input"],
+            border_color=self.p["border"],
+            text_color=self.p["text_primary"],
+        )
+        self.dev_location_entry.grid(row=1, column=1, sticky="ew", pady=7)
+
+        self._label(g, 2, "College Name")
         self.dev_college_entry = ctk.CTkEntry(
             g, fg_color=self.p["bg_input"], border_color=self.p["border"], text_color=self.p["text_primary"]
         )
-        self.dev_college_entry.grid(row=1, column=1, sticky="ew", pady=7)
+        self.dev_college_entry.grid(row=2, column=1, sticky="ew", pady=7)
 
-        self._label(g, 2, "Machine IP Address*")
+        self._label(g, 3, "Machine IP Address*")
         self.dev_ip_entry = ctk.CTkEntry(
             g, fg_color=self.p["bg_input"], border_color=self.p["border"], text_color=self.p["text_primary"]
         )
-        self.dev_ip_entry.grid(row=2, column=1, sticky="ew", pady=7)
+        self.dev_ip_entry.grid(row=3, column=1, sticky="ew", pady=7)
 
-        self._label(g, 3, "TCP Port*")
+        self._label(g, 4, "TCP Port*")
         self.dev_port_entry = ctk.CTkEntry(
             g, width=140, fg_color=self.p["bg_input"], border_color=self.p["border"], text_color=self.p["text_primary"]
         )
-        self.dev_port_entry.grid(row=3, column=1, sticky="w", pady=7)
+        self.dev_port_entry.grid(row=4, column=1, sticky="w", pady=7)
 
-        self._label(g, 4, "Comm Password / Key")
+        self._label(g, 5, "Comm Password / Key")
+        pwd_box = ctk.CTkFrame(g, fg_color="transparent")
+        pwd_box.grid(row=5, column=1, sticky="w", pady=7)
         self.dev_pwd_entry = ctk.CTkEntry(
-            g, width=140, fg_color=self.p["bg_input"], border_color=self.p["border"], text_color=self.p["text_primary"]
+            pwd_box,
+            width=190,
+            show="•",
+            placeholder_text="Leave blank to keep saved",
+            fg_color=self.p["bg_input"],
+            border_color=self.p["border"],
+            text_color=self.p["text_primary"],
         )
-        self.dev_pwd_entry.grid(row=4, column=1, sticky="w", pady=7)
+        self.dev_pwd_entry.pack(side="left", padx=(0, 8))
+        self._dev_show_pwd_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            pwd_box,
+            text="Show",
+            variable=self._dev_show_pwd_var,
+            width=56,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=self.p["text_secondary"],
+            command=lambda: self.dev_pwd_entry.configure(
+                show="" if self._dev_show_pwd_var.get() else "•"
+            ),
+        ).pack(side="left")
 
-        self._label(g, 5, "Timeout (seconds)")
+        self._label(g, 6, "Timeout (seconds)")
         self.dev_timeout_entry = ctk.CTkEntry(
             g, width=140, fg_color=self.p["bg_input"], border_color=self.p["border"], text_color=self.p["text_primary"]
         )
-        self.dev_timeout_entry.grid(row=5, column=1, sticky="w", pady=7)
+        self.dev_timeout_entry.grid(row=6, column=1, sticky="w", pady=7)
 
-        self._label(g, 6, "Connection Status")
+        self._label(g, 7, "Connection Status")
         self.dev_status_label = ctk.CTkLabel(
             g,
-            text="Disconnected",
+            text="Offline",
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             text_color=self.p["text_secondary"],
             anchor="w",
         )
-        self.dev_status_label.grid(row=6, column=1, sticky="w", pady=7)
+        self.dev_status_label.grid(row=7, column=1, sticky="w", pady=7)
 
         btns = ctk.CTkFrame(frame, fg_color="transparent")
         btns.pack(fill="x", pady=(16, 0))
@@ -756,13 +786,14 @@ class SettingsView(ctk.CTkFrame):
         if not m:
             return
         for ent, val in [
+            (self.dev_location_entry, m.get("location", "")),
             (self.dev_college_entry, m.get("college_name", "")),
             (self.dev_ip_entry, m["ip_address"]),
             (self.dev_port_entry, str(m["port"])),
-            (self.dev_pwd_entry, str(m["communication_password"])),
         ]:
             ent.delete(0, "end")
             ent.insert(0, val)
+        self.dev_pwd_entry.delete(0, "end")
 
         st = m["connection_status"]
         col = (
@@ -772,7 +803,10 @@ class SettingsView(ctk.CTkFrame):
             if st == "Error"
             else self.p["text_secondary"]
         )
-        self.dev_status_label.configure(text=st, text_color=col)
+        self.dev_status_label.configure(
+            text=format_device_status_badge(st, m.get("active_operation")),
+            text_color=col,
+        )
 
     def _test_device_settings(self) -> None:
         ip = self.dev_ip_entry.get().strip()
@@ -786,10 +820,15 @@ class SettingsView(ctk.CTkFrame):
         if not ok_port:
             self._notify(str(port_val), True)
             return
-        ok_pwd, pwd_val = validate_comm_password(pwd)
-        if not ok_pwd:
-            self._notify(str(pwd_val), True)
-            return
+        pwd_raw = self.dev_pwd_entry.get().strip()
+        pwd_val: str | None = None
+        if pwd_raw:
+            ok_pwd, validated_pwd = validate_comm_password(pwd_raw)
+            if not ok_pwd:
+                self._notify(str(validated_pwd), True)
+                return
+            pwd_val = validated_pwd
+        mid = self._machine_label_map.get(self.dev_machine_var.get())
         try:
             timeout_val = int(self.dev_timeout_entry.get().strip())
             if timeout_val < 2 or timeout_val > 60:
@@ -804,12 +843,12 @@ class SettingsView(ctk.CTkFrame):
         run_async(
             self,
             lambda: self.machine_service.test_connection_params(
-                str(ip_msg), int(port_val), str(pwd_val), timeout=timeout_val
+                str(ip_msg), int(port_val), pwd_val, timeout=timeout_val, machine_id=mid
             ),
             lambda res: (
                 self.btn_dev_test.configure(state="normal"),
                 self.dev_status_label.configure(
-                    text="Reachable" if res.success else "Error",
+                    text="◐ Online (Reachable)" if res.success else "✕ Offline (Error)",
                     text_color=self.p["status_success"] if res.success else self.p["status_error"],
                 ),
                 self._notify(res.message, not res.success),
@@ -838,9 +877,11 @@ class SettingsView(ctk.CTkFrame):
             return
 
         try:
+            pwd_raw = self.dev_pwd_entry.get().strip()
             self.machine_service.update_machine(
                 machine_id=mid,
                 machine_name=m["machine_name"],
+                location=self.dev_location_entry.get(),
                 college_name=self.dev_college_entry.get(),
                 ip_address=self.dev_ip_entry.get(),
                 port=self.dev_port_entry.get(),
@@ -848,7 +889,7 @@ class SettingsView(ctk.CTkFrame):
                 subnet_mask=m["subnet_mask"],
                 dhcp_enabled=bool(m["dhcp_enabled"]),
                 connection_type=m["connection_type"],
-                communication_password=self.dev_pwd_entry.get(),
+                communication_password=pwd_raw if pwd_raw else None,
             )
             self.db.set_setting("machine_timeout_seconds", str(timeout_val))
             self.refresh()

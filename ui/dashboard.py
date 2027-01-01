@@ -7,9 +7,15 @@ from typing import Any, Callable
 import customtkinter as ctk
 
 from services.attendance_service import AttendanceService, describe_punch_code
-from services.machine_service import MachineService
+from services.machine_service import MachineService, is_online_status
 from services.sync_service import SyncService
-from ui.components import DataTable, StatCard, build_machine_option_list, run_async
+from ui.components import (
+    DataTable,
+    StatCard,
+    build_machine_option_list,
+    format_device_status_badge,
+    run_async,
+)
 
 
 class DashboardView(ctk.CTkFrame):
@@ -214,10 +220,11 @@ class DashboardView(ctk.CTkFrame):
         self.machines_table = DataTable(
             container,
             columns=[
-                ("name", "Machine Name", 160),
-                ("ip", "IP : Port", 130),
-                ("status", "Status", 95),
-                ("last_sync", "Last Sync", 130),
+                ("name", "Device Name", 145),
+                ("location", "Location", 110),
+                ("ip", "IP : Port", 125),
+                ("status", "Status", 130),
+                ("last_sync", "Last Sync", 125),
             ],
             palette=self.p,
             on_double_click=lambda _r: self.on_navigate and self.on_navigate("machines"),
@@ -285,13 +292,17 @@ class DashboardView(ctk.CTkFrame):
         st = m["connection_status"]
         color = (
             self.p["status_success"]
-            if st == "Connected"
+            if is_online_status(st)
             else self.p["status_error"]
             if st == "Error"
             else self.p["text_secondary"]
         )
         self.conn_indicator.configure(
-            text=f"{m['model']} | {m['ip_address']}:{m['port']} | Status: {st}",
+            text=(
+                f"{m['model']} | {m.get('location') or 'No location'} | "
+                f"{m['ip_address']}:{m['port']} | "
+                f"{format_device_status_badge(st, m.get('active_operation'))}"
+            ),
             text_color=color,
         )
 
@@ -402,12 +413,15 @@ class DashboardView(ctk.CTkFrame):
             lambda m: (
                 [
                     m["machine_name"],
+                    m.get("location") or "--",
                     f"{m['ip_address']}:{m['port']}",
-                    m["connection_status"],
+                    format_device_status_badge(
+                        m["connection_status"], m.get("active_operation")
+                    ),
                     m["last_sync"] or "Never",
                 ],
                 ("success",)
-                if m["connection_status"] == "Connected"
+                if is_online_status(m["connection_status"])
                 else ("error",)
                 if m["connection_status"] == "Error"
                 else (),
